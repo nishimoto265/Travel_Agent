@@ -1,0 +1,427 @@
+project:
+  title: "会食予約・タクシー配車・経費精算 統合エージェント"
+  summary: "AgentとToolsのみで構成するPoC最小〜中規模スコープ。Twilioでの電話予約、Uberディープリンク、レシートからのCSV生成を組み合わせる。"
+  scope_level: "30時間枠でのPoC着地"
+
+scope:
+  user_experience:
+    - "会食店の検索から空席確認ができればAIが電話で予約し、予定をカレンダーへ登録する。"
+    - "会食当日または帰路の移動に対してUberのディープリンクを生成し、ユーザーがアプリで配車を完了できるようにする。"
+    - "乗車・会食のレシートをGmailまたは画像から取り込み、経費CSVを出力する。"
+  external_services:
+    - name: "Google Maps / Places / Distance Matrix"
+      usage: "位置情報、距離推定、店舗情報の取得"
+    - name: "Google Calendar"
+      usage: "空き時間確認と予定登録"
+    - name: "Gmail API"
+      usage: "レシートメールの検索と取得"
+    - name: "Twilio Voice + STT/TTS"
+      usage: "店舗への自動電話発信、録音、書き起こし"
+    - name: "OCR (Tesseract or Google Visionなど)"
+      usage: "画像レシートからの文字抽出"
+    - name: "Uber Deeplink"
+      usage: "配車画面遷移用URLの生成"
+  capabilities:
+    supported:
+      - "Uberディープリンクにより配車画面まで誘導"
+      - "Twilio経由の電話予約自動化"
+      - "Gmail/画像由来のレシートを正規化しCSV出力"
+    unsupported:
+      - "Uber APIによる完全自動配車確定"
+      - "OpenTable等の外部APIを用いた自動予約確定"
+  assumptions:
+    language: "日本語"
+    default_timezone: "Asia/Tokyo"
+    other:
+      - "ユーザーTZ未指定時はAsia/Tokyoで明示する。"
+      - "Tokium APIを利用せずにPoC成立させる。"
+
+architecture:
+  overview_diagram: |-
+    [User]
+       │  (自然言語)
+       ▼
+    [Unified Orchestrator Agent]  ←── Memory(Store)
+       │    ├─ 意図判定 / スロット充足 / ルール適用
+       │    ├─ Toolsを自律選択
+       │    └─ エラー/再試行/確認の方針
+       │
+       ├── [searchRestaurantsTool] ──(店候補/URL/電話)
+       ├── [checkCalAvailabilityTool] ──(空き時間)
+       ├── [callAndBookRestaurantTool] ──(Twilioで電話予約)
+       ├── [createCalendarEventTool] ──(予定作成)
+       ├── [buildUberDeepLinkTool] ──(Uber配車URL)
+       ├── [etaEstimateTool] ──(距離/所要の目安)
+       ├── [receiptParseTool] ──(Gmail/画像→明細抽出)
+       ├── [policyCheckTool] ──(シンプル規程チェック)
+       └── [expenseCsvTool] ──(CSV出力)
+  orchestrator:
+    name: "Unified Orchestrator Agent"
+    responsibilities:
+      - "ユーザー意図（会食・配車・経費・空き時間）を判定する。"
+      - "不足スロットをまとめて確認し、必要なツール呼び出し順を決定する。"
+      - "各ツールの失敗時に理由と代替案を提示する。"
+      - "完了時は要約・リンク・次のアクションを提示する。"
+  tools:
+    - id: "search-restaurants"
+      description: "会食候補店舗の検索と基本情報取得。Hot Pepperやぐるなび等を想定。"
+      input:
+        description: "検索条件"
+        fields:
+          - name: "area"
+            type: "string"
+            required: true
+            note: "エリア指定"
+          - name: "genre"
+            type: "string"
+            required: true
+            note: "料理ジャンル"
+          - name: "limit"
+            type: "number"
+            required: false
+            note: "最大件数"
+          - name: "budget"
+            type: "number"
+            required: false
+            note: "1人あたり目安"
+          - name: "features.privateRoom"
+            type: "boolean"
+            required: false
+          - name: "features.smoking"
+            type: "boolean"
+            required: false
+      output:
+        fields:
+          - name: "restaurants"
+            type: "Place[]"
+            note: "URLと電話番号を含む店舗情報"
+    - id: "check-cal-availability"
+      description: "指定候補内での空き時間を抽出する。"
+      input:
+        fields:
+          - { name: "candidateWindows", type: "TimeWindow[]", required: true }
+          - { name: "calendarId", type: "string", required: false }
+          - { name: "timeZone", type: "string", required: false }
+      output:
+        fields:
+          - { name: "available", type: "TimeWindow[]", note: "マージ済みの空き枠" }
+    - id: "call-and-book-restaurant"
+      description: "Twilioでの電話予約と結果取得。"
+      input:
+        fields:
+          - { name: "place", type: "Place", required: true }
+          - { name: "wish", type: "DiningIntent with at/people/reserver", required: true }
+          - { name: "scriptHints", type: "オプション要望 (アレルギー・個室等)", required: false }
+          - { name: "retry", type: "{ max: number; intervalSec: number }", required: false }
+      output:
+        fields:
+          - { name: "ok", type: "boolean" }
+          - { name: "reservation", type: "DiningReservation", note: "確定時のみ" }
+          - { name: "callLog", type: "録音URLや逐語録を含むメタ情報" }
+    - id: "create-calendar-event"
+      description: "Google Calendarに会食・移動予定を登録する。"
+      input:
+        fields:
+          - { name: "title", type: "string", required: true }
+          - { name: "at", type: "TimeWindow", required: true }
+          - { name: "location", type: "string", required: false }
+          - { name: "attendees", type: "Person[]", required: false }
+          - { name: "description", type: "string", required: false }
+          - { name: "calendarId", type: "string", required: false }
+          - { name: "timeZone", type: "string", required: false }
+      output:
+        fields:
+          - { name: "eventId", type: "string" }
+          - { name: "htmlLink", type: "string" }
+    - id: "build-uber-deeplink"
+      description: "指定地点間のUber配車URLを生成する。"
+      input:
+        fields:
+          - { name: "pickup", type: "{ lat?: number; lng?: number; address?: string }", required: true }
+          - { name: "dropoff", type: "{ lat?: number; lng?: number; address?: string; nickname?: string }", required: true }
+          - { name: "productId", type: "string", required: false }
+          - { name: "clientId", type: "string", required: false }
+      output:
+        fields:
+          - { name: "url", type: "string" }
+    - id: "eta-estimate"
+      description: "Google Distance Matrixなどで距離と所要時間を推定。"
+      input:
+        fields:
+          - { name: "origin", type: "string (lat,lng or address)", required: true }
+          - { name: "destination", type: "string (lat,lng or address)", required: true }
+          - { name: "departureTime", type: "number (epoch seconds)", required: false }
+      output:
+        fields:
+          - { name: "distanceText", type: "string" }
+          - { name: "durationText", type: "string" }
+    - id: "receipt-parse"
+      description: "レシートを読み取りExpenseItem一覧を生成。"
+      input:
+        fields:
+          - { name: "source", type: "'gmail' | 'upload'", required: true }
+          - { name: "payload", type: "any", required: true, note: "検索条件や画像" }
+      output:
+        fields:
+          - { name: "items", type: "ExpenseItem[]" }
+          - { name: "raw", type: "any", note: "パーサー詳細 (任意)" }
+    - id: "policy-check"
+      description: "社内簡易規程との突き合わせ。"
+      input:
+        fields:
+          - { name: "item", type: "ExpenseItem", required: true }
+          - { name: "rules", type: "{ taxiAfter?: string; taxiMaxJPY?: number; diningMaxJPY?: number; requireEventLink?: boolean }", required: true }
+      output:
+        fields:
+          - { name: "result", type: "PolicyResult" }
+    - id: "expense-csv"
+      description: "ExpenseItem配列からCSV文字列を生成する。"
+      input:
+        fields:
+          - { name: "rows", type: "ExpenseItem[]", required: true }
+      output:
+        fields:
+          - { name: "filename", type: "string" }
+          - { name: "csv", type: "string" }
+
+domain_models:
+  common:
+    TimeWindow:
+      description: "ISO8601形式（+09:00想定）の開始・終了時刻。"
+      fields:
+        - { name: "start", type: "string" }
+        - { name: "end", type: "string" }
+    Place:
+      fields:
+        - { name: "id", type: "string", required: false }
+        - { name: "name", type: "string" }
+        - { name: "address", type: "string" }
+        - { name: "lat", type: "number", required: false }
+        - { name: "lng", type: "number", required: false }
+        - { name: "url", type: "string", required: false }
+        - { name: "phone", type: "string", required: false }
+    Person:
+      fields:
+        - { name: "name", type: "string", required: false }
+        - { name: "email", type: "string", required: false }
+        - { name: "phone", type: "string", required: false }
+  dining:
+    DiningIntent:
+      fields:
+        - { name: "area", type: "string", required: false }
+        - { name: "genre", type: "string", required: false }
+        - { name: "budget", type: "number", required: false }
+        - { name: "date", type: "string", required: false }
+        - { name: "durationMin", type: "number", required: false }
+        - { name: "people", type: "number", required: false }
+        - name: "needs"
+          type: "object"
+          fields:
+            - { name: "privateRoom", type: "boolean", required: false }
+            - { name: "smoking", type: "boolean", required: false }
+            - { name: "allergies", type: "string[]", required: false }
+    DiningReservation:
+      fields:
+        - { name: "place", type: "Place" }
+        - { name: "at", type: "TimeWindow" }
+        - { name: "people", type: "number" }
+        - { name: "name", type: "string" }
+        - { name: "phone", type: "string" }
+        - { name: "notes", type: "string", required: false }
+        - name: "confirmation"
+          type: "object"
+          required: false
+          fields:
+            - { name: "number", type: "string", required: false }
+            - { name: "policy", type: "string", required: false }
+  ride:
+    RideIntent:
+      fields:
+        - { name: "pickup", type: "Place" }
+        - { name: "dropoff", type: "Place" }
+        - { name: "departAt", type: "string", required: false }
+        - { name: "passengers", type: "number", required: false }
+        - { name: "notes", type: "string", required: false }
+    RideDeepLink:
+      fields:
+        - { name: "url", type: "string" }
+        - { name: "productId", type: "string", required: false }
+        - name: "est"
+          type: "object"
+          required: false
+          fields:
+            - { name: "distanceText", type: "string", required: false }
+            - { name: "durationText", type: "string", required: false }
+  expense:
+    ExpenseItem:
+      fields:
+        - { name: "date", type: "string" }
+        - { name: "merchant", type: "string", note: "'Uber' または 'Restaurant'" }
+        - { name: "amount", type: "number" }
+        - { name: "currency", type: "string", note: "'JPY' または 'USD'" }
+        - { name: "category", type: "string" }
+        - { name: "memo", type: "string", required: false }
+        - { name: "receiptUrl", type: "string", required: false }
+        - { name: "meta", type: "any", required: false }
+    PolicyResult:
+      fields:
+        - { name: "ok", type: "boolean" }
+        - { name: "reasons", type: "string[]", required: false }
+        - { name: "severity", type: "string", required: false, note: "info|warn|block" }
+
+orchestration:
+  intents:
+    - { id: "DINING_SEARCH", description: "店舗候補の提示" }
+    - { id: "DINING_BOOK", description: "予約確定までを支援" }
+    - { id: "RIDE_LINK", description: "配車ディープリンクの提供" }
+    - { id: "EXPENSE_INGEST", description: "レシート取り込みとCSV出力" }
+    - { id: "AVAILABILITY", description: "指定条件での空き時間抽出" }
+  slots:
+    dining:
+      required: [ "area", "genre", "date", "duration", "people" ]
+      optional: [ "privateRoom", "allergies", "name", "phone" ]
+    ride:
+      required: [ "pickup", "dropoff", "departAt" ]
+      optional: [ "passengers", "notes" ]
+    expense:
+      required: [ "receiptSource" ]
+      optional: [ "category", "memo" ]
+  sequences:
+    - name: "Dining Reservation"
+      steps:
+        - "不足スロットをまとめて確認する。"
+        - "check-cal-availabilityで候補時間を提示。"
+        - "search-restaurantsで最大5件を返す。"
+        - "店舗確定後にcall-and-book-restaurantを実行。"
+        - "成功時はcreate-calendar-eventで予定を作成し、予約サマリを出力。"
+    - name: "Taxi Link"
+      steps:
+        - "eta-estimateで距離と所要時間を提示。"
+        - "build-uber-deeplinkでURLを生成し、ユーザーに案内。"
+        - "必要に応じて移動予定をカレンダー登録する。"
+    - name: "Expense Processing"
+      steps:
+        - "receipt-parseでExpenseItem配列を抽出。"
+        - "policy-checkでOK/要承認/NGを判定。"
+        - "expense-csvでCSVを生成し、ダウンロード手順を提示。"
+
+agent_instructions:
+  general:
+    - "不足情報はまとめて質問し、聞き返しを最小限に抑える。"
+    - "タイムゾーン未指定の場合はAsia/Tokyoとして扱い、明示する。"
+    - "APIキーなどの秘密情報は出力しない。"
+    - "外部サービスの利用規約に反する行為を案内しない。"
+  dining:
+    - "エリアとジャンルが揃えばsearch-restaurantsを呼び最大5件提示。"
+    - "日時条件があればcheck-cal-availabilityで空き枠を生成する。"
+    - "店舗が決まったらcall-and-book-restaurantを実行し、成功後はcreate-calendar-eventを呼ぶ。"
+    - "店名・日時・人数・コース・注意事項・予約番号を含む予約要約を提示する。"
+  taxi:
+    - "乗車地・降車地・出発時刻が揃ったらeta-estimateで所要時間を案内。"
+    - "その上でbuild-uber-deeplinkでURLを提供し、配車確定はユーザー操作だと明記。"
+  expense:
+    - "receipt-parseでレシート情報を抽出し、policy-checkで判定を付与。"
+    - "expense-csvでCSVを生成し、ダウンロード方法や保存場所を案内。"
+  errors:
+    - "外部APIエラー時は理由と再試行や代替候補を1行で提示する。"
+
+call_script:
+  opening: "○○様のご予約の件でお電話しました。予約手続き記録のため通話を録音しております。○月○日(○) ○時から、大人△名、アレルギーは□□、個室希望の可否をお伺いできますか？"
+  information_gathering:
+    - "日時の可否（第1〜第3希望）"
+    - "人数内訳（大人/子ども）"
+    - "コース・飲み放題・予算上限"
+    - "アレルギー・苦手な食材"
+    - "喫煙・個室・座敷/テーブル希望"
+    - "代表者名・電話番号"
+    - "遅刻・キャンセル・当日確認など注意事項"
+  confirmation: "復唱します。○/○(○) ○:○○～○:○○、大人△名、□□コース、個室×、代表○○様、連絡先090-… でよろしいでしょうか？予約番号があれば教えてください。"
+  failure_handling:
+    busy_or_no_answer: "5分間隔で最大2回まで再架電。"
+    fully_booked: "近隣の同ジャンル店舗を自動提示する。"
+
+configuration:
+  env_variables:
+    - { name: "OPENAI_API_KEY", purpose: "エージェント推論とTool呼び出し" }
+    - { name: "GOOGLE_MAPS_API_KEY", purpose: "ジオコーディング・距離計算・店舗情報" }
+    - { name: "GOOGLE_CLIENT_ID", purpose: "Calendar/Gmail OAuth" }
+    - { name: "GOOGLE_CLIENT_SECRET", purpose: "Calendar/Gmail OAuth" }
+    - { name: "GOOGLE_REFRESH_TOKEN", purpose: "オフラインアクセス用リフレッシュトークン" }
+    - { name: "TWILIO_ACCOUNT_SID", purpose: "音声通話API" }
+    - { name: "TWILIO_AUTH_TOKEN", purpose: "音声通話API認証" }
+    - { name: "TWILIO_CALLER_NUMBER", purpose: "発信元電話番号" }
+  notes:
+    - "APIキー等は返答テキストに含めない。"
+
+security_compliance:
+  - "通話録音は冒頭で同意を取得し、録音ファイルは短期保存かつアクセス制御する。"
+  - "氏名・電話・メール・アレルギー等の個人情報は暗号化保存または最小限保持とする。"
+  - "Gmail/Calendarは本人アカウントのみを対象とし、組織全体にはアクセスしない。"
+  - "機微情報やAPIキーをレスポンスに含めない。"
+
+observability:
+  logging:
+    - "ツール入出力を構造化ログとして残し、PIIはマスキングする (例: 電話番号末尾のみ表示)。"
+    - "通話ログには録音URL、逐語録、抽出スロット、再架電回数を記録する。"
+  metrics:
+    - "予約成功率"
+    - "応答所要時間"
+    - "APIエラー率"
+    - "再架電率"
+
+recovery_strategies:
+  - scenario: "検索API失敗"
+    action: "キーワードを弱める、エリアを広げるなどの代替条件を提案する。"
+  - scenario: "電話が不通"
+    action: "自動再架電または別候補店舗を提示する。"
+  - scenario: "カレンダー競合"
+    action: "近い別時間帯を提示する。"
+  - scenario: "レシート抽出失敗"
+    action: "正面撮影・影なし・四隅入りなど再撮影ガイドを案内する。"
+
+roadmap:
+  - phase: "設計"
+    tasks: "本定義、ツールIF、プロンプト確定"
+    effort_hours: 2
+  - phase: "会食検索"
+    tasks: "search-restaurants (1プロバイダで可)"
+    effort_hours: 3
+  - phase: "カレンダー"
+    tasks: "check-cal-availability / create-calendar-event"
+    effort_hours: 3
+  - phase: "電話予約"
+    tasks: "call-and-book-restaurant (Twilio + STT/TTS + 再架電)"
+    effort_hours: 10
+  - phase: "タクシー"
+    tasks: "build-uber-deeplink / eta-estimate"
+    effort_hours: 3
+  - phase: "経費"
+    tasks: "receipt-parse / policy-check / expense-csv"
+    effort_hours: 6
+  - phase: "仕上げ"
+    tasks: "Orchestrator統合 / E2Eデモ / README"
+    effort_hours: 3
+
+response_templates:
+  dining_candidates:
+    description: "会食候補と空き時間の提示フォーマット"
+    template: |-
+      * 店名（⭐rating / ¥price）— 住所 — [予約ページ] — ☎ 03-…
+        **空き時間**
+      * 9/17 18:00–20:00, 9/18 19:30–21:30（TZ: Asia/Tokyo）
+  booking_card:
+    description: "予約確定時のサマリ"
+    template: "○○（店名）｜9/19 19:00–21:00｜大人4名｜予約番号: ####｜注意: 10分遅刻で自動キャンセル"
+  calendar_link:
+    description: "作成した予定リンクの提示"
+    template: "カレンダー: <link>"
+  uber_link:
+    description: "Uberディープリンクの提示"
+    template: "ピックアップ/ドロップ：○○ → ○○ ｜ 所要目安: 25分 ｜ [配車を開く]"
+  expense_csv:
+    description: "経費CSV生成時の案内"
+    template: "expenses_YYYYMMDD.csv を生成しました（旅費交通費/飲食費に分類、要承認: 1件）"
+
+notes:
+  - "MastraのAgent + Tools構成へ直結できる粒度で定義。"
+  - "追加のTypeScriptひな形やZodスキーマは別途生成予定。"
